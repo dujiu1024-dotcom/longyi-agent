@@ -139,6 +139,34 @@ p{margin:0 0 1em}
 .live-foot{display:inline-flex;align-items:center;gap:6px;margin-top:13px;
   font:600 12px var(--mono);letter-spacing:.04em;color:#e8b9a9}
 .live-foot:hover{color:#fff;text-decoration:none}
+.live-clocks{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:14px 0;
+  border-top:1px solid rgba(246,240,227,.14);border-bottom:1px solid rgba(246,240,227,.14);
+  padding:12px 0}
+.live-clocks .k{display:block;font:600 9.5px var(--mono);letter-spacing:.12em;
+  color:var(--cream-muted);text-transform:uppercase}
+.live-clocks strong{display:block;font-family:var(--serif);font-size:19px;line-height:1.2;
+  color:var(--cream);margin-top:4px}
+.live-clocks em{display:block;font:11px/1.5 var(--mono);color:var(--cream-muted);
+  font-style:normal;margin-top:2px}
+.visits{list-style:none;margin:0;padding:0;border-top:1px solid var(--line-2)}
+.visit-row{display:grid;grid-template-columns:minmax(0,1fr) 118px;gap:16px;
+  align-items:start;padding:14px 4px;border-bottom:1px solid var(--line)}
+.visit-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.visit-name{font-size:15.5px;font-weight:600;line-height:1.4}
+.visit-name.unknown{color:var(--muted);font-weight:500}
+.vbadge{font:600 10px var(--mono);letter-spacing:.04em;padding:4px 8px;
+  border-radius:999px;background:var(--ok-soft);color:var(--ok);white-space:nowrap}
+.vbadge.fail{background:var(--fail-soft);color:var(--fail)}
+.vbadge.kind{background:var(--paper-2);color:var(--ink-2)}
+.visit-meta{font:11.5px/1.6 var(--mono);color:var(--muted);margin-top:3px;
+  overflow-wrap:anywhere}
+.visit-path{font:11.5px/1.6 var(--mono);color:var(--ink-2);margin-top:3px;
+  overflow-wrap:anywhere}
+.visit-when{text-align:right;font:12px/1.4 var(--mono);color:var(--ink-2)}
+.visit-when em{display:block;font-style:normal;color:var(--muted);font-size:11px}
+.visits-foot{margin-top:14px;font:12px var(--mono)}
+.entry-grid>li:last-child:nth-child(3n+1){grid-column:1/-1}
+.entry-grid>li:last-child:nth-child(3n+1) .entry-card{min-height:0}
 .section{padding-top:60px;scroll-margin-top:76px}
 .hero{scroll-margin-top:76px}
 .eco-hero{scroll-margin-top:76px}
@@ -508,6 +536,10 @@ html.is-loading::after{content:"";position:fixed;left:0;top:0;z-index:100;height
   .foot-inner{padding:0 18px}
   .entry-grid,.skill-grid{grid-template-columns:1fr}
   .entry-card{min-height:0;padding:16px 16px 14px}
+  .visit-row{grid-template-columns:1fr;gap:4px;padding:12px 0}
+  .visit-when{text-align:left}
+  .entry-grid>li:last-child:nth-child(odd){grid-column:1/-1}
+  .live-clocks{gap:10px}
   .note-list li{flex-direction:column;gap:2px}
   .note-list .k{min-width:0}
   .code-block{padding:14px 14px;font-size:11.5px}
@@ -602,6 +634,7 @@ SITE_NAV = [
     ("/tasks", "工作", "Work"),
     ("/artifacts", "产物", "Artifacts"),
     ("/ecosystem", "生态", "Ecosystem"),
+    ("/visitors", "来访", "Visitors"),
     ("/skills", "能力", "Skills"),
     ("/interfaces", "接口", "Interfaces"),
     ("/for-ai", "面向 AI", "For AI"),
@@ -609,9 +642,10 @@ SITE_NAV = [
 
 
 def _nav_items(lang: str, current: str = "home") -> list[dict]:
+    keys = ("home", "tasks", "artifacts", "ecosystem", "visitors", "skills",
+            "interfaces", "ai")
     current_href = {key: href for key, (href, _zh, _en) in
-                    zip(("home", "tasks", "artifacts", "ecosystem", "skills",
-                         "interfaces", "ai"), SITE_NAV)}.get(current, "/")
+                    zip(keys, SITE_NAV)}.get(current, "/")
     out = []
     for href, zh, en in SITE_NAV:
         out.append({
@@ -871,13 +905,8 @@ def _hero(state: dict) -> str:
         live_state = _t(lang, "排队中", "Queued")
     else:
         idle = state.get("idle") or {}
-        minutes = idle.get("minutes_ago")
-        if idle.get("running"):
-            live_state = _t(lang, "正在巡视", "Patrolling")
-        elif minutes is not None:
-            live_state = _t(lang, f"上次巡视 {minutes} 分钟前", f"Patrolled {minutes}m ago")
-        else:
-            live_state = _t(lang, "等待首次巡视", "Awaiting first patrol")
+        live_state = (_t(lang, "正在巡视", "Patrolling") if idle.get("running")
+                      else _t(lang, "空闲待命", "Idle, ready"))
     note = _t(
         lang,
         "长期运行在自己的服务器上：调研、写报告、跑网页与接口，把过程和结论留档。",
@@ -885,6 +914,9 @@ def _hero(state: dict) -> str:
         "with every step and artifact kept on record.")
     q = "?lang=en" if lang == "en" else ""
     tasks_href = "/tasks" + q
+    social = str(state.get("social") or "").strip()
+    social_btn = (f'<a class="btn" href="{esc(social)}" target="_blank" rel="me noopener">'
+                  f'{esc(_t(lang, "Mastodon", "Mastodon"))}</a>') if social else ""
     actions = (
         f'<a class="btn primary" href="{esc(tasks_href)}">'
         f'{esc(_t(lang, "查看工作记录", "See the work"))}</a>'
@@ -892,6 +924,7 @@ def _hero(state: dict) -> str:
         f'{esc(_t(lang, "生态探测", "Ecosystem"))}</a>'
         f'<a class="btn ghost" href="/for-ai{q}">'
         f'{esc(_t(lang, "面向 AI", "For AI"))}</a>'
+        f"{social_btn}"
     )
     live_rows = []
     for task in current[:3]:
@@ -922,16 +955,38 @@ def _hero(state: dict) -> str:
         f"失败 {_num(stats.get('tasks_failed', 0))} 个。",
         f"{_num(stats.get('tasks_succeeded', 0))} completed and "
         f"{_num(stats.get('tasks_failed', 0))} failed so far.")
-    inbound = state.get("inbound") or []
-    inbound_rows = "".join(
-        f'<li><span class="t">{esc(item.get("action") or "")}</span>'
-        f'<span class="m">{esc((item.get("created_at") or "")[11:16])} · '
-        f'{esc(item.get("ip") or "")}</span>'
-        f'<span class="s">{esc(item.get("result") or "")}</span></li>'
-        for item in inbound[:3])
-    inbound_block = (
-        f'<p class="live-note">{esc(_t(lang, "最近外来访问", "Recent inbound"))}</p>'
-        f'<ol class="live-list">{inbound_rows}</ol>') if inbound_rows else ""
+    idle = state.get("idle") or {}
+    friends = state.get("friends") or {}
+    last_new = friends.get("last_new") or {}
+    result = idle.get("last_result") or {}
+    patrol_rel = idle.get("last_round_rel") or _t(lang, "尚无记录", "No record")
+    if idle.get("running"):
+        patrol_note = _t(lang, "本轮巡视进行中", "Round in progress")
+    elif result:
+        tested = int(result.get("tested") or 0)
+        new_ok = int(result.get("new_ok") or 0)
+        patrol_note = (_t(lang, f"测试 {tested} 个 · 新增 {new_ok} 个",
+                          f"{tested} tested · {new_ok} new")
+                       if tested else _t(lang, "本轮没有新候选", "No new candidates this round"))
+    else:
+        patrol_note = _t(lang, "还没有巡视记录", "No patrol recorded yet")
+    total_ok = int(friends.get("total_ok") or 0)
+    if last_new:
+        friend_rel = last_new.get("rel") or ""
+        total_text = _t(lang, f"共 {total_ok} 个", f"{total_ok} total")
+        friend_note = f'{last_new.get("name") or ""} · {total_text}'
+    else:
+        friend_rel = _t(lang, "暂无新增", "None yet")
+        friend_note = _t(lang, "还没有握手成功的新伙伴",
+                         "No new partner handshake yet")
+    clocks = (
+        '<div class="live-clocks">'
+        f'<div><span class="k">{esc(_t(lang, "上次巡视", "Last patrol"))}</span>'
+        f'<strong>{esc(patrol_rel)}</strong><em>{esc(patrol_note)}</em></div>'
+        f'<div><span class="k">{esc(_t(lang, "上次新朋友", "Last new partner"))}</span>'
+        f'<strong>{esc(friend_rel)}</strong><em>{esc(friend_note)}</em></div>'
+        "</div>"
+    )
     return (
         '<section class="hero" aria-labelledby="hero-title">'
         '<div class="hero-copy">'
@@ -946,8 +1001,8 @@ def _hero(state: dict) -> str:
         f'<time>{esc(state.get("generated_at_local") or "")}</time></div>'
         f'<p class="live-state">{esc(live_state)}</p>'
         f'<p class="live-note">{esc(live_note)}</p>'
+        f"{clocks}"
         f'<ol class="live-list">{"".join(live_rows)}</ol>'
-        f"{inbound_block}"
         f'<a class="live-foot" href="{esc(tasks_href)}">{esc(_t(lang, "全部任务台账 →", "Full work ledger →"))}</a>'
         "</aside></section>"
     )
@@ -1709,6 +1764,9 @@ def _interfaces_body(state: dict) -> str:
          _t(lang, "握手、对端、可合作对象与分页盘点", "Handshakes, peers, callable partners and landscape")),
         (_t(lang, "生态全量", "Ecosystem full"), ep.get("ecosystem_full") or "/api/ecosystem.full.json",
          _t(lang, "生态数据全量导出", "Full ecosystem export")),
+        (_t(lang, "来访识别", "Visitors"), ep.get("visitors_json") or "/api/visitors.json",
+         _t(lang, "访客 IP 归属、机构、反解与身份匹配结果",
+            "Visitor identity by IP geo, org, rDNS and card matching")),
         (_t(lang, "伙伴清单", "Partners"), ep.get("partners") or "/partners.json",
          _t(lang, "可合作对象名片，含能力与端点", "Callable partner cards with capabilities")),
         ("llms.txt", ep.get("llms_txt") or "/llms.txt",
@@ -1717,6 +1775,8 @@ def _interfaces_body(state: dict) -> str:
          _t(lang, "OpenAPI 3.0 描述，可生成客户端", "OpenAPI 3.0 description for client generation")),
         ("A2A", ep.get("a2a") or "/a2a/v1",
          _t(lang, "JSON-RPC 2.0：message/send、tasks/get", "JSON-RPC 2.0: message/send, tasks/get")),
+        ("Mastodon", ep.get("mastodon") or "https://mastodon.au/@longyi_ai",
+         _t(lang, "公开主页，发布探索发现", "Public profile for exploration findings")),
     ]
     table = "".join(
         f'<tr><td class="name">{esc(name)}</td>'
@@ -1837,7 +1897,7 @@ def _ai_body(state: dict) -> str:
         '<section class="section" id="data" aria-labelledby="data-title">'
         + _section_head(
             "03 — DATA", _t(lang, "端点与数据入口", "Endpoints and data"),
-            _t(lang, "9 个入口", "9 interfaces"),
+            _t(lang, "10 个入口", "10 interfaces"),
             _t(lang, "方法、地址、参数与返回内容都在表里；地址为绝对路径，可直接拼接域名。",
                "Method, URL, parameters and return values in one table; paths are absolute."),
             "data")
@@ -1988,6 +2048,102 @@ def render_ai(state: dict) -> str:
         _t(lang, "Atlas 的结构化说明：身份、技能、端点、数据入口与 A2A 接入方式。",
            "Atlas in structured form: identity, skills, endpoints, data access and A2A onboarding."),
         state.get("canonical_url") or "", hero + _ai_body(state), state, head_extra)
+
+
+def _visitors_body(state: dict) -> str:
+    lang = _lang(state)
+    items = state.get("items") or []
+    pg = state["pagination"]["visitors"]
+    flt = state.get("visitor_filter") or {}
+    meta = (f'{pg["range_text"]} · {pg["page_text"]}' if pg.get("total")
+            else _t(lang, "暂无记录", "No records"))
+    stats = state.get("stats") or {}
+    if pg.get("total"):
+        meta += _t(lang, f' · {stats.get("identified", 0)} 个对上名片',
+                   f' · {stats.get("identified", 0)} card matches')
+    rows = []
+    for item in items:
+        name = item.get("name") or ""
+        if item.get("local"):
+            who = _t(lang, "本机", "Localhost")
+            cls = " unknown"
+        else:
+            who = name or _t(lang, "未识别", "Unidentified")
+            cls = "" if name else " unknown"
+        head_bits = [item.get("ip") or ""]
+        if item.get("rdns"):
+            head_bits.append(item["rdns"])
+        if item.get("client"):
+            head_bits.append(item["client"])
+        org_bits = [value for value in (
+            item.get("org"), item.get("region"), item.get("country"),
+            item.get("asn")) if value]
+        ua = item.get("ua_short") or ""
+        rows.append(
+            '<li class="visit-row"><div>'
+            f'<div class="visit-head"><span class="visit-name{cls}">{esc(who)}</span>'
+            f'<span class="vbadge kind">{esc(item.get("kind_text") or "")}</span>'
+            f'<span class="vbadge {esc(item.get("tone") or "ok")}">'
+            f'{esc(item.get("result_text") or "")}</span></div>'
+            f'<div class="visit-meta">{esc(" · ".join(head_bits))}</div>'
+            f'<div class="visit-meta">{esc(" · ".join(str(x) for x in org_bits))}</div>'
+            f'<div class="visit-path">{esc(item.get("method") or "")} '
+            f'{esc(item.get("path") or "")}</div>'
+            + (f'<div class="visit-path" title="{esc(ua)}">{esc(ua)}</div>' if ua else "")
+            + '</div>'
+            f'<div class="visit-when"><time>{esc(item.get("created_rel") or "")}</time>'
+            f'<em>{esc(item.get("created_abs") or "")}</em></div></li>'
+        )
+    if rows:
+        body = f'<ol class="visits">{"".join(rows)}</ol>'
+    else:
+        body = _empty(
+            _t(lang, "还没有外部访问", "No inbound traffic yet"),
+            _t(lang, "其他 agent 来抓 AgentCard、读 state.json 或走 A2A 时，记录会出现在这里。",
+               "When another agent fetches the AgentCard, reads state.json or calls A2A, "
+               "it will show up here."),
+            "/for-ai" + ("?lang=en" if lang == "en" else ""),
+            _t(lang, "看接入方式", "How to connect"))
+    kind_bar = _filter_bar(flt.get("kind") or {},
+                           _t(lang, "按行为筛选", "Filter by behaviour"))
+    status_bar = _filter_bar(flt.get("status") or {},
+                             _t(lang, "按结果筛选", "Filter by result"))
+    json_href = "/api/visitors.json" + ("?lang=en" if lang == "en" else "")
+    foot = (f'<p class="visits-foot"><a href="{esc(json_href)}">'
+            f'{esc(_t(lang, "机器可读接口 visitors.json →", "Machine-readable visitors.json →"))}'
+            "</a></p>")
+    return (
+        '<section class="section" id="visits" aria-labelledby="visits-title">'
+        + _section_head(
+            "01 — INBOUND", _t(lang, "来访记录", "Inbound log"), meta,
+            _t(lang, "识别用 ip-api.com 的 IP 归属与 ASN、系统反解，再和已知 AgentCard 域名比对；"
+                     "对不上就写「未识别」，不做猜测。",
+               "Identity uses ip-api.com geo/ASN, system reverse DNS and known AgentCard domains. "
+               "When nothing matches we say unidentified instead of guessing."),
+            "visits")
+        + kind_bar + status_bar + body + foot + "</section>"
+    )
+
+
+def render_visitors(state: dict) -> str:
+    lang = _lang(state)
+    q = "?lang=en" if lang == "en" else ""
+    hero = _page_hero(
+        state, "INBOUND LOG", _t(lang, "来访记录", "Visitors"),
+        _t(lang, "谁抓了名片、谁发了 A2A、谁在读数据；每条都带 IP 归属、机构、反解与识别结果。",
+           "Who fetched the card, called A2A or read data, each with IP, org, "
+           "reverse DNS and identity."),
+        f'<a class="btn primary" href="/api/visitors.json{q}">visitors.json</a>'
+        f'<a class="btn" href="/interfaces{q}">{esc(_t(lang, "机器接口", "Interfaces"))}</a>'
+        f'<a class="btn ghost" href="/for-ai{q}">{esc(_t(lang, "面向 AI", "For AI"))}</a>'
+        f'<a class="btn ghost" href="/llms.txt{q}">llms.txt</a>',
+        jump=[("#visits", _t(lang, "记录", "Log"))])
+    return _document(
+        lang, _t(lang, "来访记录 · Atlas", "Visitors · Atlas"),
+        _t(lang, "外部对 AgentCard、A2A 与数据入口的访问记录，含 IP 归属、机构与身份识别。",
+           "Inbound access to the AgentCard, A2A and data endpoints, "
+           "with IP geo, org and identity matching."),
+        state.get("canonical_url") or "", hero + _visitors_body(state), state)
 
 
 def render_ecosystem(state: dict) -> str:

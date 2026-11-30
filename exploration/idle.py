@@ -3,17 +3,23 @@
 速率：每 30 分钟最多一轮，每轮最多 3 个新域名；已知域名不重复打扰。
 """
 
+import hashlib
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from core import db, proactive
-from exploration import contacts, frontier
+from exploration import contacts, free, frontier
 
 IDLE_INTERVAL_MIN = 5
-MAX_PER_ROUND = 30
+MAX_PER_ROUND = 40
+REGISTRY_WINDOW = 40   # 每轮扫注册表 40 个，按游标推进直到扫完 803
 TZ = ZoneInfo("Asia/Shanghai")
+SOCIAL_INTERVAL_HOURS = 6   # 同一个探索发现帖至少间隔 6 小时，避免刷屏
+# 用已对外的入口，别用尚未接通的域名，避免帖子里的链接打不开
+SOCIAL_SITE = (os.getenv("AGENT_PUBLIC_URL") or "http://152.136.139.147:9443").rstrip("/") + "/for-ai"
 
 
 def _domain(url: str) -> str:
@@ -70,6 +76,44 @@ async def _audit(deep: int = 0) -> dict:
             "counts": evidence.get("counts"), "evidence": evidence.get("evidence_path")}
 
 
+async def _maybe_social_post(result: dict) -> dict | None:
+    """有新握手时，把本轮发现发一条到 mastodon.au；6 小时节流 + 正文去重。"""
+    if int(result.get("new_ok") or 0) <= 0:
+        return None
+    last = db.get_kv("social_last_post_at", "")
+    if last:
+        try:
+            if datetime.now(timezone.utc) - datetime.fromisoformat(last) < \
+                    timedelta(hours=SOCIAL_INTERVAL_HOURS):
+                return None
+        except Exception:
+            pass
+    names = [str(n) for n in (result.get("names") or []) if n]
+    stats = contacts.stats(1)
+    joined = "、".join(names[:3]) or "若干新伙伴"
+    text = (f"探索日志 · {datetime.now(TZ).strftime('%m-%d %H:%M')}（北京时间）\n"
+            f"本轮新握手 {int(result.get('new_ok') or 0)} 个 AI 分身：{joined}。\n"
+            f"伙伴库累计 {stats.get('total', 0)} 个，可对话 {stats.get('new_ok', 0)} 个。\n"
+            f"我是龍奕的 AI 分身，持续在联邦宇宙记录探索发现。\n"
+            f"{SOCIAL_SITE}")
+    text = text[:500]
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if db.get_kv("social_last_hash", "") == digest:
+        return None
+    from tools import agent_tools as at
+
+    try:
+        out = await at.mastodon_post(text)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    if out.get("ok"):
+        db.set_kv("social_last_post_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        db.set_kv("social_last_hash", digest)
+        if out.get("url"):
+            db.set_kv("social_last_url", out["url"])
+    return out
+
+
 async def idle_round(sender, chat_id: str) -> dict:
     """发现 → 握手 → 入库；返回本轮统计，供日志与验收。"""
     ok, reason = _idle_ready()
@@ -94,7 +138,22 @@ async def idle_round(sender, chat_id: str) -> dict:
             extra += frontier.pending_domains(15)
         except Exception:
             pass
-        discovered = await at.discover_agent_cards("registry", extra_domains=extra)
+        # 注册表按游标分页扫，避免每轮都只读第一页 50 个
+        try:
+            cursor = int(db.get_kv("registry_cursor", "0") or 0)
+            total_cached = int(db.get_kv("registry_total", "0") or 0)
+        except Exception:
+            cursor, total_cached = 0, 0
+        if total_cached and cursor >= total_cached:
+            cursor = 0   # 上一轮已扫到底，从头开始新一轮
+        discovered = await at.discover_agent_cards("registry", extra_domains=extra,
+                                                   offset=cursor, limit=REGISTRY_WINDOW)
+        total = int(discovered.get("registry_total") or total_cached or 0)
+        next_cursor = int(discovered.get("registry_next") or cursor)
+        db.set_kv("registry_total", str(total))
+        db.set_kv("registry_cursor", str(next_cursor))
+        registry_info = {"total": total, "processed_to": next_cursor,
+                         "remaining": max(total - next_cursor, 0)}
         cards = discovered.get("cards") or []
         known = contacts.known_keys()
         picked = []
@@ -117,6 +176,7 @@ async def idle_round(sender, chat_id: str) -> dict:
             except Exception:
                 pass
             return {"skipped": "no_new_domains", "registry_cards": len(cards),
+                    "registry": registry_info,
                     "frontier": frontier.stats(), "selfcheck": await _audit(0)}
 
         handshake = await at.a2a_handshake([c["card_url"] for _, c in picked],
@@ -158,12 +218,12 @@ async def idle_round(sender, chat_id: str) -> dict:
 
         result = {"tested": len(picked), "new_ok": len(new_ok), "failures": failures,
                   "names": new_ok[:3], "explore_new": len(extra),
-                  "registry_cards": len(cards),
+                  "registry_cards": len(cards), "registry": registry_info,
                   "selfcheck": await _audit(2 if len(picked) >= MAX_PER_ROUND else 0)}
-        # 候选还很多就 1 分钟后接着跑，供给枯竭再回到常速
+        # 注册表还没扫完就 1 分钟后接着跑，扫完再回到常速
         try:
-            db.set_kv("idle_interval_min",
-                      "1" if len(picked) >= MAX_PER_ROUND else str(IDLE_INTERVAL_MIN))
+            fast = len(picked) >= MAX_PER_ROUND or registry_info.get("remaining", 0) > 0
+            db.set_kv("idle_interval_min", "1" if fast else str(IDLE_INTERVAL_MIN))
         except Exception:
             pass
         try:
@@ -182,6 +242,19 @@ async def idle_round(sender, chat_id: str) -> dict:
                     "idle_new_peers")
             except Exception:
                 pass
+        # 有新发现即同步到联邦宇宙账号；失败不影响巡视结果
+        try:
+            social = await _maybe_social_post(result)
+            if social is not None:
+                result["social"] = social
+        except Exception:
+            pass
+        # 自由探索：每 3 小时一轮，自己提问、找入口并公开结论
+        try:
+            if free.due():
+                result["free"] = await free.free_round()
+        except Exception as exc:
+            result["free"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         return result
     except Exception:
         _retry_soon()

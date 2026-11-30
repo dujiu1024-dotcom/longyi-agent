@@ -40,6 +40,7 @@ STEP_TIMEOUT = {
     "github_search_repos": 60,
     "browse_page": 120, "browser_act": 180, "send_email": 90,
     "upload_file": 120, "submit_form": 90, "self_check": 240, "deep_explore": 240,
+    "mastodon_post": 60,
 }
 MAX_HISTORY_CHARS = 7000
 CHAT_MAX_STEPS = 10
@@ -50,7 +51,7 @@ CHAT_TOOLS = {"web_search", "fetch_page", "http_post", "jsonrpc_call",
               "tool_forge_list", "mail_read", "email_list", "email_search",
               "email_read", "email_wait_code",
               "browse_page", "browser_act", "send_email", "upload_file",
-              "submit_form", "self_check", "deep_explore"}
+              "submit_form", "self_check", "deep_explore", "mastodon_post"}
 
 
 def _tool_schemas(names: set[str] | None = None) -> list[dict]:

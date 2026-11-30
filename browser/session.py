@@ -37,6 +37,10 @@ class BrowserManager:
         self._lock = asyncio.Lock()
         self._last_used = 0.0
         self._reaper: Optional[asyncio.Task] = None
+        # 跨调用保持的会话（登录态沿用同一 context + page）
+        self._session_ctx = None
+        self._session_page = None
+        self._session_proxy = None
 
     async def _ensure_browser(self):
         if self._browser is not None:
@@ -47,7 +51,12 @@ class BrowserManager:
         self._pw = await async_playwright().start()
         if CDP_URL:
             # 连接本机 Chrome（经 WireGuard），仅借用其能力，不接管生命周期
-            self._browser = await self._pw.chromium.connect_over_cdp(CDP_URL)
+            try:
+                self._browser = await self._pw.chromium.connect_over_cdp(CDP_URL)
+            except Exception:
+                # 本机 Chrome/CDP 不可达时回退到服务器本地无头 Chromium，保证工具可用
+                self._browser = await self._pw.chromium.launch(headless=True, args=LAUNCH_ARGS)
+                self._reaper = asyncio.create_task(self._reap_idle())
         else:
             self._browser = await self._pw.chromium.launch(headless=True, args=LAUNCH_ARGS)
             self._reaper = asyncio.create_task(self._reap_idle())
@@ -61,6 +70,13 @@ class BrowserManager:
                 await self.close()
 
     async def close(self) -> None:
+        if self._session_ctx is not None:
+            try:
+                await self._session_ctx.close()
+            except Exception:
+                pass
+            self._session_ctx = None
+            self._session_page = None
         if self._browser is not None:
             # CDP 模式下浏览器属于用户本机，只断开连接，不关闭进程
             if not CDP_URL:
@@ -78,6 +94,33 @@ class BrowserManager:
         if self._reaper is not None:
             self._reaper.cancel()
             self._reaper = None
+
+    async def _ensure_page(self, reset: bool = False, proxy: str | None = None):
+        """返回跨调用复用的页面（同一 context 保留 cookie/登录态）。
+
+        reset=True 时丢弃旧会话重建；proxy 变化时重建 context 以套用新代理。
+        默认复用同一 page，让多步注册/登录流程能连起来。
+        """
+        proxy = (proxy or "").strip() or None
+        if (self._session_page is not None and not self._session_page.is_closed()
+                and not reset and proxy == self._session_proxy):
+            return self._session_page
+        if self._session_ctx is not None:
+            try:
+                await self._session_ctx.close()
+            except Exception:
+                pass
+            self._session_ctx = None
+            self._session_page = None
+        browser = await self._ensure_browser()
+        kwargs = {"viewport": {"width": 1280, "height": 800},
+                  "user_agent": DEFAULT_UA, "locale": "zh-CN"}
+        if proxy:
+            kwargs["proxy"] = {"server": proxy}
+        self._session_ctx = await browser.new_context(**kwargs)
+        self._session_page = await self._session_ctx.new_page()
+        self._session_proxy = proxy
+        return self._session_page
 
     def _shot(self, page, prefix: str = "act") -> str:
         shot_dir = Path(os.getenv("AGENT_ARTIFACT_DIR", "/var/lib/agent/artifacts")).parent / "screenshots"
@@ -141,22 +184,25 @@ class BrowserManager:
         raise ValueError(f"未知操作 {op}")
 
     async def interact(self, url: str = "", steps: list | None = None, screenshot: bool = True,
-                       timeout_ms: int = 25000, wait_ms: int = 600) -> dict:
-        """在一个页面里按步骤点击/输入/上传/提交，每步失败重试两次，末尾截图留证。"""
+                       timeout_ms: int = 25000, wait_ms: int = 600,
+                       reset: bool = False, proxy: str | None = None) -> dict:
+        """在复用页面里按步骤点击/输入/上传/提交，每步失败重试两次，末尾截图留证。
+
+        默认复用同一 context+page，因此前一次调用建立的 cookie/登录态会延续到下一次；
+        reset=True 时丢弃旧会话重建；proxy 非空时该会话走指定 HTTP 代理（如隧道出口）。
+        """
         steps = steps or []
         result: dict = {"url": url, "final_url": url, "title": "", "ok": True,
-                        "steps": [], "errors": [], "screenshot": None, "text": ""}
+                        "steps": [], "errors": [], "screenshot": None, "text": "",
+                        "reused_session": not reset, "proxy": proxy or None}
         async with self._lock:
             started = time.monotonic()
             try:
-                browser = await self._ensure_browser()
+                page = await self._ensure_page(reset, proxy)
             except Exception as exc:
                 result["ok"] = False
                 result["errors"].append({"step": "launch", "error": f"{type(exc).__name__}: {str(exc)[:240]}"})
                 return result
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 800}, user_agent=DEFAULT_UA, locale="zh-CN")
-            page = await context.new_page()
             try:
                 if url:
                     await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -195,24 +241,24 @@ class BrowserManager:
                         result["screenshot"] = str(path)
                     except Exception:
                         pass
-                await context.close()
+                # 不关闭页面：保留会话供下一次调用继续（reaper 空闲到时统一回收）
                 self._last_used = time.monotonic()
             result["elapsed"] = round(time.monotonic() - started, 2)
         return result
 
     async def render(self, url: str, timeout_ms: int = 25000, screenshot: bool = True,
-                     wait_ms: int = 1500) -> dict:
+                     wait_ms: int = 1500, proxy: str | None = None) -> dict:
         """打开页面并返回渲染后的文本；失败抛异常由调用方处理。"""
         result: dict = {"url": url, "final_url": url, "title": "", "text": "",
                         "html_len": 0, "screenshot": None, "error": None}
         async with self._lock:
             started = time.monotonic()
             browser = await self._ensure_browser()
-            context = await browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                user_agent=DEFAULT_UA,
-                locale="zh-CN",
-            )
+            kwargs = {"viewport": {"width": 1280, "height": 800},
+                      "user_agent": DEFAULT_UA, "locale": "zh-CN"}
+            if (proxy or "").strip():
+                kwargs["proxy"] = {"server": proxy.strip()}
+            context = await browser.new_context(**kwargs)
             page = await context.new_page()
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)

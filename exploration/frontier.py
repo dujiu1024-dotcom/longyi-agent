@@ -199,8 +199,9 @@ async def expand(seed_urls: list | None = None, depth: int = 1, budget: int = 12
                 result["dead"] += 1
                 result["deadends"].append({"url": url, "reason": str(exc)[:120]})
                 continue
-            if r.status_code >= 400 or "html" not in (r.headers.get("content-type", "").lower()) \
-                    and "text" not in (r.headers.get("content-type", "").lower()):
+            ct = (r.headers.get("content-type") or "").lower()
+            is_doc = (not ct) or any(x in ct for x in ("html", "text", "json", "xml"))
+            if r.status_code >= 400 or not is_doc:
                 mark_dead(url, f"HTTP {r.status_code}")
                 result["dead"] += 1
                 result["deadends"].append({"url": url, "reason": f"HTTP {r.status_code}"})
@@ -209,10 +210,16 @@ async def expand(seed_urls: list | None = None, depth: int = 1, budget: int = 12
             meta = page_meta(html) if html else {"title": "", "description": ""}
             text = visible_text(html, read_chars) if html else ""
             links = harvest_links(str(r.url), html, same_domain_only)
+            if "json" in ct:
+                # JSON 目录/API 也是有效线索：抽出其中的 http 地址继续入队
+                extra_urls = re.findall(r"https?://[^\s\"'<>\\]+", html)[:60]
+                links = list(dict.fromkeys(links + extra_urls))
             mark_visited(url)
             result["visited"] += 1
+            # JSON 没有可见正文，用原始响应参与“是否值得深挖”判断
+            judge_text = text or html[:read_chars]
             worth = _worth(str(r.url), meta.get("title", ""), meta.get("description", ""),
-                           text, links)
+                           judge_text, links)
             if worth:
                 result["worth"] += 1
                 result["understanding"].append({

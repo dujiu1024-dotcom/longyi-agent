@@ -24,11 +24,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from api import eco_zh, site_i18n, site_templates
 from core import db, identity
 from exploration import contacts as contact_store
+from exploration import visitors as visitor_id
 
 PUBLIC_URL = os.getenv("AGENT_PUBLIC_URL", "http://152.136.139.147:9443").rstrip("/")
 CANONICAL_BASE = os.getenv("AGENT_CANONICAL_URL", "https://eduplay.cloud").rstrip("/")
 AGENT_NAME = identity.name()
 DESCRIPTION = identity.tagline()
+SOCIAL_MASTODON = "https://mastodon.au/@longyi_ai"
 SKILLS = [
     {
         "id": "web_research",
@@ -82,9 +84,11 @@ async def inbound_log(request: Request, call_next):
         path = request.url.path
         if path.startswith(WATCH_PATHS) and not path.startswith("/a2a/"):
             action = "agent_card" if "agent-card" in path else path.strip("/") or "root"
-            db.add_inbound(_client_ip(request), request.method, path, response.status_code,
+            ip = _client_ip(request)
+            db.add_inbound(ip, request.method, path, response.status_code,
                            request.headers.get("user-agent", ""), action,
                            f"HTTP {response.status_code}", int((time.time() - t0) * 1000))
+            visitor_id.observe(ip)
     except Exception:
         pass
     return response
@@ -1036,6 +1040,22 @@ def _artifacts_href(apage: int, asize: int, ftype: str = "",
     return "/artifacts" + (f"?{'&'.join(parts)}" if parts else "")
 
 
+def _visitors_href(page: int, size: int, kind: str = "all",
+                   status: str = "all", lang: str = "zh") -> str:
+    parts = []
+    if kind != "all":
+        parts.append("kind=" + quote(kind))
+    if status != "all":
+        parts.append("status=" + quote(status))
+    if page > 1:
+        parts.append(f"page={page}")
+    if size != DEFAULT_SIZE:
+        parts.append(f"size={size}")
+    if lang == "en":
+        parts.append("lang=en")
+    return "/visitors" + (f"?{'&'.join(parts)}" if parts else "")
+
+
 def _page_lang_links(path: str, lang: str, params: tuple = ()) -> list[dict]:
     links = []
     for code, label in (("zh", "中文"), ("en", "English")):
@@ -1100,6 +1120,7 @@ def _agent_payload(lang: str = "zh") -> dict:
     return {"name": AGENT_NAME, "description": tagline,
             "owner": str(identity.load().get("owner") or "").strip(),
             "tagline": tagline, "url": PUBLIC_URL, "version": "0.1.0",
+            "social": {"mastodon": SOCIAL_MASTODON},
             "lang": lang}
 
 
@@ -1132,6 +1153,10 @@ def _endpoints_payload() -> dict:
         "tasks_page_en": f"{PUBLIC_URL}/tasks?lang=en",
         "artifacts_page": f"{PUBLIC_URL}/artifacts",
         "artifacts_page_en": f"{PUBLIC_URL}/artifacts?lang=en",
+        "visitors_page": f"{PUBLIC_URL}/visitors",
+        "visitors_page_en": f"{PUBLIC_URL}/visitors?lang=en",
+        "visitors_json": f"{PUBLIC_URL}/api/visitors.json",
+        "visitors_json_en": f"{PUBLIC_URL}/api/visitors.json?lang=en",
         "skills_page": f"{PUBLIC_URL}/skills",
         "skills_page_en": f"{PUBLIC_URL}/skills?lang=en",
         "interfaces_page": f"{PUBLIC_URL}/interfaces",
@@ -1139,6 +1164,7 @@ def _endpoints_payload() -> dict:
         "ai_page": f"{PUBLIC_URL}/for-ai",
         "ai_page_en": f"{PUBLIC_URL}/for-ai?lang=en",
         "a2a": f"{PUBLIC_URL}/a2a/v1",
+        "mastodon": SOCIAL_MASTODON,
     }
 
 
@@ -1176,6 +1202,11 @@ def _home_state(request: Request) -> dict:
     groups = _task_groups()
     eco = _ecosystem_overview(lang)
     summary = eco.get("summary") or {}
+    inbound_stats = db.inbound_stats()
+    sources = db.inbound_sources()
+    profiles = db.get_visitor_profiles(
+        [row["ip"] for row in sources if row.get("ip")])
+    identified = sum(1 for item in profiles.values() if item.get("name"))
 
     entries = [
         {"n": "01", "href": _tasks_href(1, DEFAULT_SIZE, "", lang),
@@ -1199,7 +1230,16 @@ def _home_state(request: Request) -> dict:
                     f"{summary.get('landscape_total', 0)} 条盘点",
          "meta_en": f"{summary.get('partners_ok', 0)} callable · "
                     f"{summary.get('landscape_total', 0)} entries"},
-        {"n": "04", "href": "/skills" + ("?lang=en" if lang == "en" else ""),
+        {"n": "04",
+         "href": "/visitors" + ("?lang=en" if lang == "en" else ""),
+         "title_zh": "来访记录", "title_en": "Visitors",
+         "desc_zh": "谁抓了名片、谁发了 A2A、谁在读数据；带 IP 归属、机构与识别结果。",
+         "desc_en": "Who fetched the card, called A2A or read data, with IP, org and identity.",
+         "meta_zh": f"{inbound_stats.get('total', 0)} 次访问 · "
+                    f"{identified} 个对上名片",
+         "meta_en": f"{inbound_stats.get('total', 0)} visits · "
+                    f"{identified} card matches"},
+        {"n": "05", "href": "/skills" + ("?lang=en" if lang == "en" else ""),
          "title_zh": "能力清单", "title_en": "Skills",
          "desc_zh": "按工具分组的真实能力与调用次数，以及三项对外技能。",
          "desc_en": "Capabilities by toolset with real call counts, plus three public skills.",
@@ -1207,13 +1247,13 @@ def _home_state(request: Request) -> dict:
                     f"{stats.get('tool_calls', 0)} 次调用",
          "meta_en": f"{len(_capabilities(tools, now, lang))} groups · "
                     f"{stats.get('tool_calls', 0)} calls"},
-        {"n": "05", "href": "/interfaces" + ("?lang=en" if lang == "en" else ""),
+        {"n": "06", "href": "/interfaces" + ("?lang=en" if lang == "en" else ""),
          "title_zh": "机器接口", "title_en": "Interfaces",
          "desc_zh": "AgentCard、状态、导出、生态数据与 A2A 端点，全部支持 ?lang=en。",
          "desc_en": "AgentCard, state, export, ecosystem data and A2A endpoints; all accept ?lang=en.",
          "meta_zh": "8 个稳定入口",
          "meta_en": "8 stable endpoints"},
-        {"n": "06", "href": "/for-ai" + ("?lang=en" if lang == "en" else ""),
+        {"n": "07", "href": "/for-ai" + ("?lang=en" if lang == "en" else ""),
          "title_zh": "面向 AI", "title_en": "For AI",
          "desc_zh": "以结构化信息为主：身份、能力、端点、数据入口与接入方式。",
          "desc_en": "Structured first: identity, capabilities, endpoints, data access and onboarding.",
@@ -1229,6 +1269,7 @@ def _home_state(request: Request) -> dict:
         "lang": lang,
         "page": "home",
         "agent": _agent_payload(lang),
+        "social": SOCIAL_MASTODON,
         "counts": counts,
         "runtime": {"running": counts.get("tasks_running", 0),
                     "pending": counts.get("tasks_pending", 0),
@@ -1236,8 +1277,8 @@ def _home_state(request: Request) -> dict:
         "stats": stats,
         "current": latest,
         "entries": entries,
-        "idle": _idle_payload(),
-        "inbound": _inbound_payload(),
+        "idle": _idle_payload(now, lang),
+        "friends": _friends_payload(now, lang),
         "generated_at": db.now(),
         "generated_at_local": _fmt_local(now),
         "lang_links": _page_lang_links("/", lang),
@@ -1358,6 +1399,118 @@ def _artifacts_page_state(request: Request) -> dict:
     }
 
 
+VISITOR_KINDS = ("all", "card", "a2a", "data")
+VISITOR_STATUS = ("all", "ok", "fail")
+
+
+def _visitors_page_state(request: Request) -> dict:
+    lang = _lang(request)
+    page = max(1, _safe_int(request.query_params.get("page"), 1))
+    size = _clamp_size(_safe_int(request.query_params.get("size"), DEFAULT_SIZE))
+    kind = (request.query_params.get("kind") or "all").strip().lower()
+    if kind not in VISITOR_KINDS:
+        kind = "all"
+    status = (request.query_params.get("status") or "all").strip().lower()
+    if status not in VISITOR_STATUS:
+        status = "all"
+
+    now = datetime.now(timezone.utc)
+    kind_sql = "" if kind == "all" else kind
+    status_sql = "" if status == "all" else status
+    _, total = db.inbound_page(0, 0, kind_sql, status_sql)
+    pg = _pagination(
+        total, page, size,
+        lambda p, s: _visitors_href(p, s, kind, status, lang), "条", lang)
+    offset = pg["start"] - 1 if total else 0
+    rows, _ = db.inbound_page(pg["size"], offset, kind_sql, status_sql)
+    profiles = db.get_visitor_profiles(
+        [row["ip"] for row in rows if row.get("ip")])
+
+    items = []
+    for row in rows:
+        meta = profiles.get(row.get("ip") or "") or {}
+        ts = _parse_ts(row.get("created_at"))
+        code = row.get("status")
+        kind_key = visitor_id.classify(row.get("method"), row.get("path"))
+        items.append({
+            **row,
+            "kind": kind_key,
+            "kind_text": visitor_id.behavior_text(kind_key, lang),
+            "created_rel": _rel(ts, now, lang),
+            "created_abs": _fmt_local(ts),
+            "result_text": f"HTTP {code}" if code else (row.get("result") or ""),
+            "tone": "ok" if isinstance(code, int) and code < 400 else "fail",
+            "name": meta.get("name") or "",
+            "identified": bool(meta.get("name")),
+            "local": visitor_id.is_private(row.get("ip") or ""),
+            "org": meta.get("org") or meta.get("isp") or "",
+            "asn": meta.get("asn") or "",
+            "country": meta.get("country") or "",
+            "region": " · ".join(x for x in (meta.get("region"), meta.get("city")) if x),
+            "rdns": meta.get("rdns") or "",
+            "client": (visitor_id.client_from_ua(row.get("ua") or "")
+                       or meta.get("client") or ""),
+            "ua_short": (row.get("ua") or "")[:90],
+            "profile_error": meta.get("error") or "",
+        })
+
+    kind_names = {"all": _t_text(lang, "全部", "All"),
+                  "card": _t_text(lang, "抓名片", "Card"),
+                  "a2a": "A2A",
+                  "data": _t_text(lang, "读数据", "Data")}
+    kind_links = [
+        {"value": key,
+         "count": db.inbound_page(
+             0, 0, "" if key == "all" else key, status_sql)[1],
+         "href": _visitors_href(1, size, key, status, lang),
+         "current": key == kind, "name": kind_names[key]}
+        for key in VISITOR_KINDS
+    ]
+    status_names = {"all": _t_text(lang, "全部", "All"),
+                    "ok": _t_text(lang, "成功", "OK"),
+                    "fail": _t_text(lang, "失败", "Failed")}
+    status_links = [
+        {"value": key,
+         "count": db.inbound_page(
+             0, 0, kind_sql, "" if key == "all" else key)[1],
+         "href": _visitors_href(1, size, kind, key, lang),
+         "current": key == status, "name": status_names[key]}
+        for key in VISITOR_STATUS
+    ]
+
+    stats = db.inbound_stats()
+    sources = db.inbound_sources()
+    all_profiles = db.get_visitor_profiles(
+        [row["ip"] for row in sources if row.get("ip")])
+    stats["identified"] = sum(
+        1 for item in all_profiles.values() if item.get("name"))
+    stats["enriched"] = sum(
+        1 for item in all_profiles.values()
+        if item.get("name") or item.get("org") or item.get("country")
+        or item.get("rdns"))
+
+    params = []
+    if kind != "all":
+        params.append(("kind", kind))
+    if status != "all":
+        params.append(("status", status))
+    return {
+        "lang": lang,
+        "page": "visitors",
+        "agent": _agent_payload(lang),
+        "items": items,
+        "stats": stats,
+        "pagination": {"visitors": pg},
+        "visitor_filter": {"kind": {"value": kind, "links": kind_links},
+                           "status": {"value": status, "links": status_links}},
+        "generated_at": db.now(),
+        "generated_at_local": _fmt_local(now),
+        "lang_links": _page_lang_links("/visitors", lang, tuple(params)),
+        "canonical_url": CANONICAL_BASE + "/visitors" + (
+            "?" + "&".join(f"{k}={v}" for k, v in params) if params else ""),
+    }
+
+
 def _skills_page_state(request: Request) -> dict:
     lang = _lang(request)
     now = datetime.now(timezone.utc)
@@ -1400,6 +1553,7 @@ def _ai_data_entries(lang: str) -> list[dict]:
     join = "&" if q else "?"
     state_url = f"/api/state.json{q}{join}page=1&size=20&apage=1&asize=20"
     eco_url = f"/api/ecosystem.json{q}{join}page=1&size=10"
+    visit_url = f"/api/visitors.json{q}{join}page=1&size=10"
     if lang == "en":
         rows = [
             ("AgentCard", "GET", f"/.well-known/agent-card.json{q}", "none",
@@ -1414,6 +1568,8 @@ def _ai_data_entries(lang: str) -> list[dict]:
              "Handshakes, peers, callable partners and the paginated landscape"),
             ("Ecosystem full", "GET", f"/api/ecosystem.full.json{q}", "lang",
              "Full ecosystem export without pagination"),
+            ("Visitors", "GET", visit_url, "page, size, kind, status, lang",
+             "Visitor identity: IP geo/org, rDNS, UA, behaviour, matched name"),
             ("Partners", "GET", f"/partners.json{q}", "lang",
              "Callable partner cards with capabilities and endpoints"),
             ("llms.txt", "GET", f"/llms.txt{q}", "lang",
@@ -1466,6 +1622,7 @@ def _ai_page_state(request: Request) -> dict:
         "owner": agent["owner"],
         "url": PUBLIC_URL,
         "language": "en" if lang == "en" else "zh-CN",
+        "social": {"mastodon": SOCIAL_MASTODON},
         "protocol": "A2A / JSON-RPC 2.0",
         "agent_card": f"{PUBLIC_URL}/.well-known/agent-card.json"
                       + ("?lang=en" if lang == "en" else ""),
@@ -1489,6 +1646,7 @@ def _ai_page_state(request: Request) -> dict:
         "lang": lang,
         "page": "ai",
         "agent": agent,
+        "social": SOCIAL_MASTODON,
         "stats": stats,
         "capabilities": _skills_payload(lang),
         "facts": _facts(lang),
@@ -1507,27 +1665,54 @@ def _t_text(lang: str, zh: str, en: str) -> str:
     return en if lang == "en" else zh
 
 
-def _idle_payload() -> dict:
+def _idle_payload(now: datetime | None = None, lang: str = "zh") -> dict:
+    now = now or datetime.now(timezone.utc)
     last = db.get_kv("idle_last_round", "")
     running = db.get_kv("idle_running", "0") == "1"
+    ts = _parse_ts(last)
     minutes = None
-    if last:
-        try:
-            minutes = int((datetime.now(timezone.utc)
-                           - datetime.fromisoformat(last)).total_seconds() // 60)
-        except Exception:
-            minutes = None
+    if ts:
+        minutes = int((now - ts).total_seconds() // 60)
     rounds = []
     try:
         rounds = json.loads(db.get_kv("idle_rounds", "[]") or "[]")[-3:]
     except Exception:
         rounds = []
     return {"running": running, "last_round": last, "minutes_ago": minutes,
+            "last_round_rel": _rel(ts, now, lang),
+            "last_round_abs": _fmt_local(ts),
             "last_result": rounds[-1] if rounds else None}
 
 
-def _inbound_payload(limit: int = 12) -> list[dict]:
-    return db.recent_inbound(limit)
+def _friends_payload(now: datetime, lang: str) -> dict:
+    """最近一次握手成功的新伙伴，与巡视时间分开统计。"""
+    rows = _query("SELECT domain, name, first_seen FROM contacts"
+                  " WHERE status='ok' ORDER BY first_seen DESC LIMIT 1")
+    total = _query("SELECT COUNT(*) n FROM contacts WHERE status='ok'")[0]["n"]
+    week = _query("SELECT COUNT(*) n FROM contacts WHERE status='ok'"
+                  " AND first_seen >= datetime('now','-7 day')")[0]["n"]
+    last_new = None
+    if rows:
+        row = rows[0]
+        ts = _parse_ts(row.get("first_seen"))
+        last_new = {"name": row.get("name") or row.get("domain") or "",
+                    "domain": row.get("domain") or "",
+                    "at": _fmt_local(ts), "rel": _rel(ts, now, lang)}
+    return {"last_new": last_new, "total_ok": total, "new_7d": week}
+
+
+def _inbound_payload(limit: int = 12, now: datetime | None = None,
+                     lang: str = "zh") -> list[dict]:
+    now = now or datetime.now(timezone.utc)
+    items = db.recent_inbound(limit)
+    for item in items:
+        ts = _parse_ts(item.get("created_at"))
+        code = item.get("status")
+        item["created_rel"] = _rel(ts, now, lang) if ts else ""
+        item["created_abs"] = _fmt_local(ts)
+        item["tone"] = "ok" if isinstance(code, int) and code < 400 else "fail"
+        item["result_text"] = f"HTTP {code}" if code else (item.get("result") or "")
+    return items
 
 
 def _state(page: int = 1, size: int = DEFAULT_SIZE,
@@ -1586,8 +1771,8 @@ def _state(page: int = 1, size: int = DEFAULT_SIZE,
         "tasks_merged": merge_tasks,
         "pagination": {"tasks": task_pg, "artifacts": art_pg},
         "partners": _partners(lang),
-        "idle": _idle_payload(),
-        "inbound": _inbound_payload(),
+        "idle": _idle_payload(now, lang),
+        "inbound": _inbound_payload(12, now, lang),
         "inbound_stats": db.inbound_stats(),
         "ecosystem": _ecosystem_overview(lang),
         "artifacts": artifacts_page,
@@ -1643,6 +1828,8 @@ def _agent_card(lang: str = "zh") -> dict:
         "defaultOutputModes": ["application/json", "text/markdown"],
         "skills": skills,
         "securitySchemes": {"none": {"type": "none"}},
+        "profiles": {"mastodon": SOCIAL_MASTODON},
+        "documentationUrl": f"{PUBLIC_URL}/for-ai",
     }
 
 
@@ -1683,6 +1870,11 @@ async def artifacts_page(request: Request) -> str:
     return site_templates.render_artifacts(_artifacts_page_state(request))
 
 
+@app.get("/visitors", response_class=HTMLResponse)
+async def visitors_page(request: Request) -> str:
+    return site_templates.render_visitors(_visitors_page_state(request))
+
+
 @app.get("/skills", response_class=HTMLResponse)
 async def skills_page(request: Request) -> str:
     return site_templates.render_skills(_skills_page_state(request))
@@ -1706,6 +1898,22 @@ async def state_json(request: Request) -> dict:
 @app.get("/api/inbound.json")
 async def inbound_json(limit: int = 20) -> dict:
     return {"stats": db.inbound_stats(), "items": db.recent_inbound(max(1, min(limit, 100)))}
+
+
+@app.get("/api/visitors.json")
+async def visitors_json(request: Request) -> dict:
+    state = _visitors_page_state(request)
+    return {
+        "generated_at": state["generated_at"],
+        "generated_at_local": state["generated_at_local"],
+        "lang": state["lang"],
+        "source": "ip-api.com + system DNS + AgentCard matching",
+        "stats": state["stats"],
+        "pagination": state["pagination"]["visitors"],
+        "filter": {"kind": state["visitor_filter"]["kind"]["value"],
+                    "status": state["visitor_filter"]["status"]["value"]},
+        "items": state["items"],
+    }
 
 
 @app.get("/api/export.json")
@@ -1800,6 +2008,10 @@ async def openapi() -> dict:
                                "responses": {"200": {"description": "HTML"}}}},
             "/artifacts": {"get": {"summary": "产物列表（人类可读，分页 + 类型筛选）",
                                    "responses": {"200": {"description": "HTML"}}}},
+            "/visitors": {"get": {"summary": "来访记录（人类可读，分页 + 行为/结果筛选）",
+                                  "responses": {"200": {"description": "HTML"}}}},
+            "/api/visitors.json": {"get": {"summary": "来访者识别结果（机器可读）",
+                                           "responses": {"200": {"description": "JSON"}}}},
             "/skills": {"get": {"summary": "能力清单（人类可读）",
                                 "responses": {"200": {"description": "HTML"}}}},
             "/interfaces": {"get": {"summary": "机器接口说明（人类可读）",
@@ -1846,10 +2058,11 @@ async def robots_txt() -> str:
 
 @app.get("/sitemap.xml", response_class=PlainTextResponse)
 async def sitemap_xml() -> str:
-    urls = ["/", "/tasks", "/artifacts", "/ecosystem", "/skills", "/interfaces",
-            "/for-ai", "/llms.txt", "/.well-known/agent-card.json",
-            "/openapi.json", "/api/state.json", "/api/ecosystem.json",
-            "/api/ecosystem.full.json", "/partners.json"]
+    urls = ["/", "/tasks", "/artifacts", "/ecosystem", "/visitors", "/skills",
+            "/interfaces", "/for-ai", "/llms.txt",
+            "/.well-known/agent-card.json", "/openapi.json", "/api/state.json",
+            "/api/ecosystem.json", "/api/ecosystem.full.json", "/partners.json",
+            "/api/visitors.json"]
     body = "".join(
         f"<url><loc>https://eduplay.cloud{u}</loc>"
         f"<changefreq>{'daily' if u == '/' else 'weekly'}</changefreq></url>"
@@ -1941,8 +2154,11 @@ stable, complementary peers in my contact book.
 - Protocol: JSON-RPC 2.0, POST {PUBLIC_URL}/a2a/v1
 - Methods: message/send (submit a task), tasks/get (query a task)
 - Limits: 60 rpm per IP; request body <=32KB; read-only chat skills only, no high-risk actions.
+- Visitor identity: /api/visitors.json?page=&size=&kind=&status= returns IP geo/org, rDNS,
+  UA, behaviour and matched AgentCard name; name is empty when unidentified.
 - Human pages (all accept ?lang=en): /tasks work ledger · /artifacts downloads ·
-  /skills capabilities · /interfaces machine endpoints · /for-ai structured brief · /ecosystem probing
+  /skills capabilities · /visitors inbound log · /interfaces machine endpoints ·
+  /for-ai structured brief · /ecosystem probing
 
 ## Note
 This endpoint is plain HTTP until the domain is ready; do not send sensitive credentials.
@@ -1998,8 +2214,10 @@ This endpoint is plain HTTP until the domain is ready; do not send sensitive cre
 - 方法：message/send（提交任务）、tasks/get（查询任务）
 - 限制：按 IP 60 rpm；请求体 ≤32KB；只提供只读对话能力，不接受高危动作。
 - 语言：以上接口均支持 ?lang=en 返回英文。
+- 来访识别：/api/visitors.json?page=&size=&kind=&status= 返回访客 IP 归属、机构、反解、
+  UA、行为与名片匹配结果；认不出的 name 为空。
 - 人类页面（均支持 ?lang=en）：/tasks 任务台账 · /artifacts 产物 · /skills 能力 ·
-  /interfaces 机器接口 · /for-ai 面向 AI 的结构化说明 · /ecosystem 生态探测
+  /visitors 来访记录 · /interfaces 机器接口 · /for-ai 面向 AI 的结构化说明 · /ecosystem 生态探测
 
 ## 说明
 本端点当前为 HTTP 明文（域名备案前），请勿在其中传输敏感凭据。
@@ -2031,6 +2249,7 @@ async def a2a(request: Request):
     def _log_a2a(result: str) -> None:
         db.add_inbound(caller_ip, "POST", request.url.path, 200, caller_ua,
                        f"a2a:{method}", result)
+        visitor_id.observe(caller_ip)
 
     if method == "message/send":
         message = params.get("message") or {}

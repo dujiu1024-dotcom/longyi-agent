@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS inbound_requests (
   ms INTEGER,
   created_at TEXT DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS visitor_profiles (
+  ip TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  updated_at TEXT DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS contacts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   dedupe_key TEXT UNIQUE,
@@ -319,8 +324,70 @@ def add_inbound(ip: str, method: str, path: str, status: int, ua: str = "",
 def recent_inbound(limit: int = 12) -> list[dict]:
     with connect() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT ip,method,path,status,action,result,created_at FROM inbound_requests"
-            " ORDER BY id DESC LIMIT ?", (limit,))]
+            "SELECT id,ip,method,path,status,ua,action,result,ms,created_at"
+            " FROM inbound_requests ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def inbound_page(limit: int = 10, offset: int = 0, kind: str = "",
+                 status: str = "") -> tuple[list[dict], int]:
+    """按行为类型与结果筛选的来访记录，返回 (当页记录, 总数)。"""
+    where: list[str] = []
+    if kind == "card":
+        where.append("path LIKE '%agent-card%'")
+    elif kind == "a2a":
+        where.append("path LIKE '/a2a/%'")
+    elif kind == "data":
+        where.append("path NOT LIKE '%agent-card%' AND path NOT LIKE '/a2a/%'")
+    if status == "ok":
+        where.append("status < 400")
+    elif status == "fail":
+        where.append("status >= 400")
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with connect() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) n FROM inbound_requests{clause}").fetchone()["n"]
+        rows = conn.execute(
+            "SELECT id,ip,method,path,status,ua,action,result,ms,created_at"
+            f" FROM inbound_requests{clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset)).fetchall()
+    return [dict(r) for r in rows], int(total)
+
+
+def inbound_sources() -> list[dict]:
+    """按 IP 聚合的来源清单，用于识别与回填。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT ip, COUNT(*) n, MAX(created_at) last_seen"
+            " FROM inbound_requests WHERE ip != '' GROUP BY ip"
+            " ORDER BY last_seen DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_visitor_profiles(ips: list[str]) -> dict[str, dict]:
+    if not ips:
+        return {}
+    marks = ",".join("?" for _ in ips)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT ip,data,updated_at FROM visitor_profiles WHERE ip IN ({marks})",
+            tuple(ips)).fetchall()
+    out: dict[str, dict] = {}
+    for row in rows:
+        try:
+            data = json.loads(row["data"])
+        except Exception:
+            data = {}
+        data["updated_at"] = row["updated_at"]
+        out[row["ip"]] = data
+    return out
+
+
+def save_visitor_profile(ip: str, data: dict) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO visitor_profiles(ip,data,updated_at) VALUES(?,?,datetime('now'))"
+            " ON CONFLICT(ip) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (ip, json.dumps(data, ensure_ascii=False)))
 
 
 def inbound_stats() -> dict:

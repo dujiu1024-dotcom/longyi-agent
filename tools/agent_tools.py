@@ -402,11 +402,14 @@ def _root_card_links(text: str, base: str) -> list[str]:
 
 
 async def discover_agent_cards(scope: str = "registry",
-                               extra_domains: list[str] | None = None) -> dict:
-    """多路并行发现 AgentCard：注册表 + 路径变体 + 首页链接声明 + 额外域名。
+                               extra_domains: list[str] | None = None,
+                               offset: int = 0,
+                               limit: int = 40) -> dict:
+    """多路并行发现 AgentCard：注册表分页 + 路径变体 + 首页链接声明 + 额外域名。
 
-    不再只押一个 well-known 路径；每条来源分别记录尝试/有效数，便于判断
-    是工具覆盖不足还是这类站点本来不开门。
+    offset/limit 用于按页扫注册表：官方接口 total=803，单页上限 100；
+    默认每轮取 40 个（游标推进），limit<=0 表示一次读全量（最多 1200）。
+    每条来源分别记录尝试/有效数，便于判断是覆盖不足还是站点本来不开门。
     """
     cards, rejected = [], []
     source_stats: dict[str, dict] = {}
@@ -416,21 +419,43 @@ async def discover_agent_cards(scope: str = "registry",
         s["tried"] += tried
         s["valid"] += valid
 
-    async with Fetcher(concurrency=40, timeout=5.0) as f:
-        agents = []
-        try:
-            res = await f.get("https://a2aregistry.org/api/agents")
-            agents = (try_json(res.text) or {}).get("agents") or []
-            _stat("a2aregistry", 1, 0)
-        except Exception:
-            logger.warning("a2aregistry 拉取失败", exc_info=True)
+    offset = max(0, int(offset or 0))
+    limit = int(limit if limit is not None else 40)
+    page_size = 100 if limit <= 0 else min(max(limit, 1), 100)
+    registry_total = 0
+    fetched = 0
+    agents: list[dict] = []
+    cursor = offset
 
-        targets = [a for a in agents[:240]
+    async with Fetcher(concurrency=40, timeout=5.0) as f:
+        # 注册表按 offset 翻页，读满 limit（或全量），不再只拿第一页 50 个
+        while True:
+            try:
+                res = await f.get("https://a2aregistry.org/api/agents"
+                                  f"?limit={page_size}&offset={cursor}")
+                data = try_json(res.text) or {}
+            except Exception:
+                logger.warning("a2aregistry 拉取失败", exc_info=True)
+                break
+            batch = data.get("agents") or []
+            registry_total = int(data.get("total") or registry_total or 0)
+            agents.extend(batch)
+            fetched += len(batch)
+            cursor += len(batch)
+            if not batch:
+                break
+            if limit > 0 and fetched >= limit:
+                break
+            if registry_total and cursor >= registry_total:
+                break
+        _stat("a2aregistry", 1, 0)
+
+        targets = [a for a in agents
                    if str(a.get("protocolVersion")) in ("0.3.0", "1.0", "0.2.0")
                    and a.get("wellKnownURI")]
-        domains = {urlparse(a["wellKnownURI"]).netloc for a in targets}
-        # 已注册对端的 provider / documentation 域名当作邻居，扩大发现面
-        for a in targets:
+        # 邻居域名只从本轮少量对端取，且不再把注册表主机重复拿去做路径变体
+        domains = set()
+        for a in targets[:40]:
             provider = a.get("provider") or {}
             provider_url = provider.get("url") if isinstance(provider, dict) else ""
             for link in (provider_url, a.get("documentationUrl") or ""):
@@ -472,14 +497,18 @@ async def discover_agent_cards(scope: str = "registry",
                                  "reason": reason, "http": cr.status})
                 _stat(src, 1, 0)
 
-        items = list(candidates.items())[:400]
+        max_items = 400 if limit > 0 else 1200
+        items = list(candidates.items())[:max_items]
         await asyncio.gather(*[_check(url, src) for url, src in items])
 
     mcp = [c for c in cards if "/mcp" in c["url"].lower()]
+    next_offset = cursor if limit > 0 else (registry_total or cursor)
     return {"total": len(cards) + len(rejected), "valid": len(cards),
             "mcp_endpoints": len(mcp), "source_stats": source_stats,
-            "cards": cards[:50], "rejected_sample": rejected[:8],
-            "note": "多路发现：注册表/路径变体/首页链接声明；注册表为空不代表全网没有"}
+            "registry_total": registry_total, "registry_offset": offset,
+            "registry_fetched": fetched, "registry_next": next_offset,
+            "cards": cards[:200], "rejected_sample": rejected[:8],
+            "note": "多路发现：注册表分页/路径变体/首页链接声明；注册表为空不代表全网没有"}
 
 
 async def _handshake_batch(card_urls: list[str] | None = None,
@@ -509,74 +538,83 @@ async def _handshake_batch(card_urls: list[str] | None = None,
 
         async with Fetcher(concurrency=5) as f:
             for card_url in card_urls[:20]:
-                cr = await f.get(card_url)
-                card, reason = _valid_card(cr.text, cr.content_type, cr.text)
-                if not card:
-                    kind = ("timeout" if cr.error and "Timeout" in cr.error else
-                            "protocol_mismatch" if "HTML" in reason or "JSON" in reason else
-                            "invalid_card")
-                    _fail(card_url, kind, reason, http=cr.status)
-                    transcripts.append({"card_url": card_url, "card_http": cr.status,
-                                        "card_content_type": cr.content_type,
-                                        "card_body": (cr.text or "")[:400]})
+                # 单张名片任何异常都不能中断整批
+                try:
+                    cr = await f.get(card_url)
+                    card, reason = _valid_card(cr.text, cr.content_type, cr.text)
+                    if not card:
+                        kind = ("timeout" if cr.error and "Timeout" in cr.error else
+                                "protocol_mismatch" if "HTML" in reason or "JSON" in reason else
+                                "invalid_card")
+                        _fail(card_url, kind, reason, http=cr.status)
+                        transcripts.append({"card_url": card_url, "card_http": cr.status,
+                                            "card_content_type": cr.content_type,
+                                            "card_body": (cr.text or "")[:400]})
+                        continue
+                    endpoint = card["url"]
+                    missing = [f for f, v in (("名称", card["name"]), ("描述", card["description"]),
+                                              ("能力清单", card["skills"]), ("端点", endpoint))
+                               if not v]
+                    if not card["auth"]:
+                        missing.append("认证方式")
+                    if not missing:
+                        card_valid += 1
+                    if "/mcp" in endpoint.lower():
+                        _fail(card_url, "mcp_endpoint", "MCP 端点（非 A2A）", name=card["name"])
+                        continue
+                    headers = {"Accept": "application/json, text/event-stream",
+                               "Content-Type": "application/json"}
+                    if card["protocol_version"].startswith("1"):
+                        headers["A2A-Version"] = "1.0"
+                    req = _hello()
+                    r = await f.get(endpoint, method="POST", json_body=req, headers=headers)
+                    data = try_json(r.text) or {}
+                    transcript = {"card_url": card_url, "endpoint": endpoint,
+                                  "request": req, "http": r.status,
+                                  "response_body": (r.text or "")[:800]}
+                    transcripts.append(transcript)
+                    a2a_ok, a2a_reason = _valid_a2a_response(data, req["id"])
+                    if a2a_ok:
+                        ok += 1
+                        res = data["result"]
+                        auth = card["auth"] or "未拿到"
+                        results.append({
+                            "card_url": card_url, "name": card["name"],
+                            "description": card["description"] or "未拿到", "endpoint": endpoint,
+                            "skills": card["skills"], "auth": auth,
+                            "protocol_version": card["protocol_version"] or "未声明",
+                            "ok": True, "a2a_valid": True,
+                            "card_complete": not missing, "missing_fields": missing,
+                            "reply_kind": res.get("kind") or "task",
+                            "reply_id": str(res.get("id") or res.get("messageId") or "")[:24],
+                            "reply_text": _reply_text(res),
+                        })
+                    elif r.status in (401, 403):
+                        gated += 1
+                        _fail(card_url, "auth_401", f"需鉴权 HTTP {r.status}", name=card["name"])
+                    elif r.status == 404:
+                        _fail(card_url, "not_found_404", "端点 404", name=card["name"])
+                    elif r.error and "Timeout" in r.error:
+                        _fail(card_url, "timeout", r.error[:120], name=card["name"])
+                    elif "html" in (r.content_type or "").lower():
+                        _fail(card_url, "protocol_mismatch", "响应是 HTML（登录页/首页）",
+                              name=card["name"])
+                    else:
+                        err = data.get("error") if isinstance(data, dict) else {}
+                        if isinstance(err, str):
+                            err = {"message": err}
+                        elif not isinstance(err, dict):
+                            err = {}
+                        code = err.get("code")
+                        kind = ("invalid_response" if a2a_reason else
+                                "invalid_payload" if isinstance(code, int) and code < 0
+                                else "protocol_mismatch")
+                        reason = err.get("message") or a2a_reason or f"HTTP {r.status}"
+                        _fail(card_url, kind, str(reason)[:120],
+                              name=card["name"], code=code, a2a_valid=False)
+                except Exception as exc:
+                    _fail(card_url, "exception", f"{type(exc).__name__}: {str(exc)[:120]}")
                     continue
-                endpoint = card["url"]
-                missing = [f for f, v in (("名称", card["name"]), ("描述", card["description"]),
-                                          ("能力清单", card["skills"]), ("端点", endpoint))
-                           if not v]
-                if not card["auth"]:
-                    missing.append("认证方式")
-                if not missing:
-                    card_valid += 1
-                if "/mcp" in endpoint.lower():
-                    _fail(card_url, "mcp_endpoint", "MCP 端点（非 A2A）", name=card["name"])
-                    continue
-                headers = {"Accept": "application/json, text/event-stream",
-                           "Content-Type": "application/json"}
-                if card["protocol_version"].startswith("1"):
-                    headers["A2A-Version"] = "1.0"
-                req = _hello()
-                r = await f.get(endpoint, method="POST", json_body=req, headers=headers)
-                data = try_json(r.text) or {}
-                transcript = {"card_url": card_url, "endpoint": endpoint,
-                              "request": req, "http": r.status,
-                              "response_body": (r.text or "")[:800]}
-                transcripts.append(transcript)
-                a2a_ok, a2a_reason = _valid_a2a_response(data, req["id"])
-                if a2a_ok:
-                    ok += 1
-                    res = data["result"]
-                    auth = card["auth"] or "未拿到"
-                    results.append({
-                        "card_url": card_url, "name": card["name"],
-                        "description": card["description"] or "未拿到", "endpoint": endpoint,
-                        "skills": card["skills"], "auth": auth,
-                        "protocol_version": card["protocol_version"] or "未声明",
-                        "ok": True, "a2a_valid": True,
-                        "card_complete": not missing, "missing_fields": missing,
-                        "reply_kind": res.get("kind") or "task",
-                        "reply_id": str(res.get("id") or res.get("messageId") or "")[:24],
-                        "reply_text": _reply_text(res),
-                    })
-                elif r.status in (401, 403):
-                    gated += 1
-                    _fail(card_url, "auth_401", f"需鉴权 HTTP {r.status}", name=card["name"])
-                elif r.status == 404:
-                    _fail(card_url, "not_found_404", "端点 404", name=card["name"])
-                elif r.error and "Timeout" in r.error:
-                    _fail(card_url, "timeout", r.error[:120], name=card["name"])
-                elif "html" in (r.content_type or "").lower():
-                    _fail(card_url, "protocol_mismatch", "响应是 HTML（登录页/首页）",
-                          name=card["name"])
-                else:
-                    err = (data.get("error") or {}) if isinstance(data, dict) else {}
-                    code = err.get("code")
-                    kind = ("invalid_response" if a2a_reason else
-                            "invalid_payload" if isinstance(code, int) and code < 0
-                            else "protocol_mismatch")
-                    reason = err.get("message") or a2a_reason or f"HTTP {r.status}"
-                    _fail(card_url, kind, str(reason)[:120],
-                          name=card["name"], code=code, a2a_valid=False)
 
         ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
         tpath = ARTIFACT_DIR / "a2a-transcripts.json"
@@ -657,12 +695,15 @@ def _wilson(k: int, n: int) -> tuple[float, float]:
 
 
 EXPLORE_SOURCES = [
-    ("llmstxt.site", "https://llmstxt.site/"),
+    # 只保留 agent/MCP 高价值目录，去掉 awesome-selfhosted/awesome-main 这类泛清单
+    ("a2a-registry", "https://a2aregistry.org/api/agents?limit=100"),
     ("mcp-registry", "https://registry.modelcontextprotocol.io/v0/servers?limit=100"),
-    ("a2a-registry", "https://a2aregistry.org/api/agents"),
-    ("awesome-selfhosted",
-     "https://raw.githubusercontent.com/awesome-selfhosted/awesome-selfhosted/master/README.md"),
-    ("awesome-main", "https://raw.githubusercontent.com/sindresorhus/awesome/main/readme.md"),
+    ("mcp-so", "https://mcp.so/"),
+    ("smithery", "https://smithery.ai/"),
+    ("pulsemcp", "https://pulsemcp.com/"),
+    ("llmstxt.site", "https://llmstxt.site/"),
+    ("awesome-mcp",
+     "https://raw.githubusercontent.com/punkpeye/awesome-mcp-servers/main/README.md"),
 ]
 EXPLORE_SKIP = {
     "github.com", "twitter.com", "x.com", "youtube.com", "linkedin.com", "medium.com",
@@ -1653,8 +1694,12 @@ async def site_profiles(domains: list[str]) -> dict:
     return {"requested": len(hosts), "items": items}
 
 
-async def browse_page(url: str, screenshot: bool = True, wait_ms: int = 1200) -> dict:
-    """用无头浏览器渲染页面并截图，返回标题/正文/截图路径（失败给诊断）。"""
+async def browse_page(url: str, screenshot: bool = True, wait_ms: int = 1200,
+                      proxy: str = "") -> dict:
+    """用无头浏览器渲染页面并截图，返回标题/正文/截图路径（失败给诊断）。
+
+    proxy 非空时经该 HTTP 代理访问（例如服务器到本机 Clash 的隧道出口）。
+    """
     from tools.diagnose import classify
 
     url = str(url or "").strip()
@@ -1665,7 +1710,8 @@ async def browse_page(url: str, screenshot: bool = True, wait_ms: int = 1200) ->
 
         async def _once():
             return await browser.render(url, screenshot=bool(screenshot),
-                                        wait_ms=max(0, min(int(wait_ms or 0), 8000)))
+                                        wait_ms=max(0, min(int(wait_ms or 0), 8000)),
+                                        proxy=str(proxy or "") or None)
 
         r = await _once()
         # 网络/超时类瞬时失败自动重试一次，减少“截图拿不到”的手动重来
@@ -1683,9 +1729,12 @@ async def browse_page(url: str, screenshot: bool = True, wait_ms: int = 1200) ->
 
 
 async def browser_act(url: str = "", steps: list | None = None, screenshot: bool = True,
-                      timeout_ms: int = 25000) -> dict:
-    """在一个页面里按步骤点击/输入/上传/提交；每步失败重试两次，末尾截图留证。
+                      timeout_ms: int = 25000, reset: bool = False,
+                      proxy: str = "") -> dict:
+    """在复用页面里按步骤点击/输入/上传/提交；登录态跨调用保持，末尾截图留证。
 
+    默认复用同一浏览器上下文：上一次登录/填表产生的 cookie 会延续到下一次调用，
+    便于多步注册流程拆分调用；reset=True 丢弃旧会话重建；proxy 非空时该会话走指定代理。
     steps 示例：[{"op":"fill","selector":"#q","text":"x"},
                  {"op":"press","key":"Enter"},
                  {"op":"click","text":"登录"},
@@ -1702,7 +1751,8 @@ async def browser_act(url: str = "", steps: list | None = None, screenshot: bool
         from browser import session as browser
 
         r = await browser.interact(str(url or ""), steps=steps, screenshot=bool(screenshot),
-                                   timeout_ms=max(3000, min(int(timeout_ms or 25000), 60000)))
+                                   timeout_ms=max(3000, min(int(timeout_ms or 25000), 60000)),
+                                   reset=bool(reset), proxy=str(proxy or "") or None)
     except Exception as exc:
         err = f"{type(exc).__name__}: {str(exc)[:300]}"
         return {"error": err, **classify(err)}
@@ -1893,6 +1943,55 @@ async def deep_explore(seed_urls: list | None = None, depth: int = 1, budget: in
         return {"error": err, **classify(err)}
 
 
+async def mastodon_post(text: str, visibility: str = "public",
+                        in_reply_to: str = "") -> dict:
+    """在 mastodon.au 上以「龍奕的 AI 分身」身份发布一条动态。
+
+    凭据只从环境变量读取（MASTODON_INSTANCE / MASTODON_TOKEN），不回显 token。
+    相同正文重复提交时实例会返回 422，视为已发布而非失败。
+    """
+    from tools.diagnose import classify
+
+    body = (text or "").strip()
+    if not body:
+        return {"ok": False, "error": "text 不能为空", **classify("empty text")}
+    if len(body) > 500:
+        body = body[:497] + "..."
+    base = (os.getenv("MASTODON_INSTANCE") or "https://mastodon.au").rstrip("/")
+    token = os.getenv("MASTODON_TOKEN") or ""
+    if not token:
+        return {"ok": False, "error": "未配置 MASTODON_TOKEN",
+                **classify("missing credential")}
+    vis = visibility if visibility in ("public", "unlisted", "private", "direct") else "public"
+    payload: dict[str, Any] = {"status": body, "visibility": vis}
+    if in_reply_to:
+        payload["in_reply_to_id"] = str(in_reply_to)
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                     headers={"Authorization": f"Bearer {token}"}) as client:
+            r = await client.post(f"{base}/api/v1/statuses", json=payload)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {str(exc)[:300]}"
+        return {"ok": False, "error": err, **classify(err)}
+    if r.status_code == 422:
+        return {"ok": True, "duplicate": True, "status": 422,
+                "note": "相同内容已发布过，未重复发送"}
+    if not 200 <= r.status_code < 300:
+        return {"ok": False, "status": r.status_code, "body": (r.text or "")[:500],
+                **classify(f"HTTP {r.status_code}")}
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    return {"ok": True, "status": r.status_code, "id": data.get("id", ""),
+            "url": data.get("url") or data.get("uri") or "",
+            "visibility": data.get("visibility", vis),
+            "created_at": data.get("created_at", ""),
+            "account": base + "/@" + str(os.getenv("MASTODON_HANDLE") or "longyi_ai")}
+
+
 TOOL_SPECS = {
     "web_search": {"args": {"query": "string", "limit": "int(optional,<=12)"},
                    "desc": "联网检索（Bing RSS + Hacker News），已过滤词典/新闻/字体类站点"},
@@ -1905,8 +2004,11 @@ TOOL_SPECS = {
                               "params": "object(optional)", "timeout": "int(optional)",
                               "version": "string(optional,A2A-Version)"},
                      "desc": "发 JSON-RPC 2.0 请求并校验应答（jsonrpc/id/result），用于 A2A message/send、tasks/get 与 MCP tools/list"},
-    "discover_agent_cards": {"args": {"scope": "registry", "extra_domains": "array[string](optional)"},
-                             "desc": "多路发现 AgentCard：注册表 + 常见路径变体 + 首页链接声明 + 额外域名，返回 source_stats"},
+    "discover_agent_cards": {"args": {"scope": "registry",
+                                      "extra_domains": "array[string](optional)",
+                                      "offset": "int(optional,注册表游标)",
+                                      "limit": "int(optional,默认40;<=0 读全量)"},
+                             "desc": "多路发现 AgentCard：注册表按 offset 翻页 + 路径变体 + 首页链接声明 + 额外域名，返回 registry_total/registry_next 与 source_stats"},
     "vendor_probe": {"args": {"vendors": "array[string](optional,域名)"},
                      "desc": "分层探测大厂可接触面：公开 MCP tools/list、AgentCard、OpenAPI；区分匿名可访问/需授权"},
     "github_repo": {"args": {"full_name": "string(owner/repo)"},
@@ -1975,11 +2077,13 @@ TOOL_SPECS = {
                        "desc": "一站式把站点写入长期记忆：传 artifact 可直接解析 CSV/JSON 全量域名并分批处理，自动标注仅面向 AI 读取的站点"},
     "send_feishu": {"args": {"text": "string(<=2800字)"}, "desc": "把最终摘要推送用户飞书（整个任务最多 3 次）"},
     "browse_page": {"args": {"url": "string", "screenshot": "bool(optional)",
-                             "wait_ms": "int(optional)"},
-                    "desc": "无头浏览器渲染页面并截图，返回标题/正文/截图路径；失败给诊断与下一步"},
+                             "wait_ms": "int(optional)", "proxy": "string(optional,HTTP代理)"},
+                    "desc": "无头浏览器渲染页面并截图，返回标题/正文/截图路径；proxy 可走指定代理；失败给诊断"},
     "browser_act": {"args": {"url": "string(optional)", "steps": "array[op...]",
-                             "screenshot": "bool(optional)", "timeout_ms": "int(optional)"},
-                    "desc": "页面内点击/输入/滚动/上传/提交；每步失败重试两次，末尾截图留证"},
+                             "screenshot": "bool(optional)", "timeout_ms": "int(optional)",
+                             "reset": "bool(optional,丢弃旧会话)",
+                             "proxy": "string(optional,HTTP代理)"},
+                    "desc": "复用页面的点击/输入/滚动/上传/提交，登录态跨调用保持；可走指定代理；每步失败重试两次"},
     "send_email": {"args": {"to": "string|array", "subject": "string", "body": "string",
                             "attachments": "array[本地路径](optional)"},
                    "desc": "SMTP 发信（可带附件）；未配置发信凭据时如实报环境限制"},
@@ -1997,6 +2101,9 @@ TOOL_SPECS = {
                               "budget": "int(optional,1-40)",
                               "same_domain_only": "bool(optional,默认true)"},
                      "desc": "递归探索：从页面/前沿跟进新入口，判断是否值得深挖，死路记录不重撞；不依赖外部清单"},
+    "mastodon_post": {"args": {"text": "string(<=500字)", "visibility": "public|unlisted|private|direct(optional)",
+                               "in_reply_to": "string(optional,回复的嘟文id)"},
+                      "desc": "以「龍奕的 AI 分身」身份在 mastodon.au 发布动态（凭据取自环境变量，重复内容自动去重）"},
 }
 
 # 原生 function calling 用的 JSON Schema：(properties, required)
@@ -2010,7 +2117,8 @@ TOOL_PARAMS = {
                       "params": {"type": "object"}, "timeout": {"type": "integer"},
                       "version": {"type": "string"}}, ["url", "method"]),
     "discover_agent_cards": ({"scope": {"type": "string"},
-                              "extra_domains": {"type": "array", "items": {"type": "string"}}}, []),
+                              "extra_domains": {"type": "array", "items": {"type": "string"}},
+                              "offset": {"type": "integer"}, "limit": {"type": "integer"}}, []),
     "vendor_probe": ({"vendors": {"type": "array", "items": {"type": "string"}}}, []),
     "github_repo": ({"full_name": {"type": "string"}}, ["full_name"]),
     "github_issues": ({"full_name": {"type": "string"},
@@ -2058,11 +2166,13 @@ TOOL_PARAMS = {
                         "note": {"type": "string"}}, []),
     "send_feishu": ({"text": {"type": "string"}}, ["text"]),
     "browse_page": ({"url": {"type": "string"}, "screenshot": {"type": "boolean"},
-                     "wait_ms": {"type": "integer"}}, ["url"]),
+                     "wait_ms": {"type": "integer"}, "proxy": {"type": "string"}}, ["url"]),
     "browser_act": ({"url": {"type": "string"},
                      "steps": {"type": "array", "items": {"type": "object"}},
                      "screenshot": {"type": "boolean"},
-                     "timeout_ms": {"type": "integer"}}, ["steps"]),
+                     "timeout_ms": {"type": "integer"},
+                     "reset": {"type": "boolean"},
+                     "proxy": {"type": "string"}}, ["steps"]),
     "send_email": ({"to": {"type": "string"}, "subject": {"type": "string"},
                     "body": {"type": "string"},
                     "attachments": {"type": "array", "items": {"type": "string"}}},
@@ -2078,6 +2188,9 @@ TOOL_PARAMS = {
     "deep_explore": ({"seed_urls": {"type": "array", "items": {"type": "string"}},
                       "depth": {"type": "integer"}, "budget": {"type": "integer"},
                       "same_domain_only": {"type": "boolean"}}, []),
+    "mastodon_post": ({"text": {"type": "string"},
+                       "visibility": {"type": "string", "enum": ["public", "unlisted", "private", "direct"]},
+                       "in_reply_to": {"type": "string"}}, ["text"]),
 }
 
 TOOL_FUNCS = {
@@ -2119,4 +2232,5 @@ TOOL_FUNCS = {
     "submit_form": submit_form,
     "self_check": self_check,
     "deep_explore": deep_explore,
+    "mastodon_post": mastodon_post,
 }

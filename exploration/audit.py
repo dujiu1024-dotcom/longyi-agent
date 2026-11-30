@@ -102,18 +102,107 @@ async def _deep(limit: int) -> list[dict]:
     return out
 
 
-async def run(deep: int = 0) -> dict:
-    checks, counts = _structural()
-    checks.append(_extrapolation())
-    deep_samples = await _deep(deep)
-    if deep_samples:
-        bad = [s for s in deep_samples if not s.get("real")]
-        checks.append({"check": f"抽样重抓 card_url（{len(deep_samples)} 个）",
-                       "ok": not bad, "value": len(bad), "detail": "非真实 JSON 卡的数量"})
+async def _remark_bad(samples: list[dict]) -> int:
+    """抽样重抓发现非真实名片时，把对应 ok 记录降级为 fail:card_invalid。"""
+    bad = [s for s in samples if not s.get("real")]
+    n = 0
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for s in bad:
+        try:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE contacts SET status='fail:card_invalid', last_checked=? "
+                    "WHERE card_url=? AND status='ok'", (now, s.get("card_url", "")))
+                n += 1
+        except Exception:
+            pass
+    return n
+
+
+def _merge_duplicates() -> int:
+    """把 dedupe_key 相同的多条合并成一条：成功优先、信息取全、首见取最早。"""
+    try:
+        with db.connect() as conn:
+            keys = [r["dedupe_key"] for r in conn.execute(
+                "SELECT dedupe_key FROM contacts GROUP BY dedupe_key HAVING COUNT(1) > 1")]
+    except Exception:
+        return 0
+    merged = 0
+    for key in keys:
+        with db.connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM contacts WHERE dedupe_key=? ORDER BY (status='ok') DESC, "
+                "COALESCE(last_checked,'') DESC", (key,))]
+            if len(rows) < 2:
+                continue
+
+            def first(field: str):
+                for row in rows:
+                    if row.get(field):
+                        return row[field]
+                return rows[0].get(field)
+
+            keep = rows[0]
+            seen = [r.get("first_seen") for r in rows if r.get("first_seen")]
+            checked = [r.get("last_checked") for r in rows if r.get("last_checked")]
+            conn.execute(
+                "UPDATE contacts SET name=?,description=?,capabilities=?,card_url=?,endpoint=?,"
+                "auth=?,status=?,last_result=?,first_seen=?,last_checked=?,tags=? WHERE id=?",
+                (first("name"), first("description"), first("capabilities"), first("card_url"),
+                 first("endpoint"), first("auth"), keep.get("status") or first("status"),
+                 first("last_result"), min(seen) if seen else keep.get("first_seen"),
+                 max(checked) if checked else keep.get("last_checked"),
+                 keep.get("tags") or first("tags"), keep["id"]))
+            conn.execute("DELETE FROM contacts WHERE dedupe_key=? AND id<>?", (key, keep["id"]))
+        merged += 1
+    return merged
+
+
+async def _regenerate_coverage() -> str:
+    """产物口径缺失时重跑一次 explore_web，重写带样本声明的 coverage 文件。"""
+    try:
+        from tools import agent_tools as at
+
+        r = await at.explore_web(limit=10)
+        return f"regenerated_coverage selected={r.get('selected')}"
+    except Exception as exc:
+        return f"regenerate_failed {type(exc).__name__}: {str(exc)[:120]}"
+
+
+async def run(deep: int = 0, remediate: bool = True) -> dict:
+    checks: list[dict] = []
+    counts: dict = {}
+    deep_samples: list[dict] = []
+    attempts: list[dict] = []
+    for round_no in range(2):
+        checks, counts = _structural()
+        checks.append(_extrapolation())
+        deep_samples = []
+        if deep > 0:
+            deep_samples = await _deep(deep)
+            bad = [s for s in deep_samples if not s.get("real")]
+            checks.append({"check": f"抽样重抓 card_url（{len(deep_samples)} 个）",
+                           "ok": not bad, "value": len(bad), "detail": "非真实 JSON 卡的数量"})
+        failed = [c["check"] for c in checks if not c.get("ok")]
+        if not failed:
+            attempts.append({"round": round_no + 1, "failed": [], "actions": []})
+            break
+        if not remediate or round_no == 1:
+            attempts.append({"round": round_no + 1, "failed": failed, "actions": []})
+            break
+        actions: list[str] = []
+        if any("去重" in f for f in failed):
+            actions.append(f"merged_duplicate_groups={_merge_duplicates()}")
+        if any(("样本口径" in f) or ("探索产物" in f) for f in failed):
+            actions.append(await _regenerate_coverage())
+        if deep > 0 and any("抽样重抓" in f for f in failed):
+            actions.append(f"marked_invalid_cards={await _remark_bad(deep_samples)}")
+        attempts.append({"round": round_no + 1, "failed": failed, "actions": actions})
+
     ok = all(c.get("ok") for c in checks)
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     evidence = {"at": at, "ok": ok, "counts": counts, "checks": checks,
-                "deep_samples": deep_samples}
+                "deep_samples": deep_samples, "attempts": attempts}
     try:
         ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
