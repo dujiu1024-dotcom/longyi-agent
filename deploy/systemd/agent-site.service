@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent Site / A2A gateway (public 9443)
+After=network-online.target agent-api.service
+Wants=network-online.target
+
+[Service]
+User=agent
+Group=agent
+EnvironmentFile=/etc/agent/agent.env
+WorkingDirectory=/opt/agent
+ExecStart=/opt/agent/.venv/bin/uvicorn api.site:app --host 0.0.0.0 --port 9443 --workers 1
+Restart=always
+RestartSec=5
+MemoryMax=256M
+OOMScoreAdjust=300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/agent
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+[Unit]
+Description=Agent Worker (task loop)
+After=network-online.target agent-api.service
+Wants=network-online.target
+
+[Service]
+User=agent
+Group=agent
+EnvironmentFile=/etc/agent/agent.env
+WorkingDirectory=/opt/agent
+ExecStart=/opt/agent/.venv/bin/python -m worker.main
+Restart=always
+RestartSec=5
+# 部署/重启时先 drain 在跑任务，再强杀
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=360
+MemoryMax=900M
+OOMScoreAdjust=100
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/agent
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent API (Feishu long connection)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=agent
+Group=agent
+EnvironmentFile=/etc/agent/agent.env
+WorkingDirectory=/opt/agent
+ExecStart=/opt/agent/.venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8100 --workers 1
+Restart=always
+RestartSec=3
+MemoryMax=512M
+OOMScoreAdjust=200
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/agent
+
+[Install]
+WantedBy=multi-user.target

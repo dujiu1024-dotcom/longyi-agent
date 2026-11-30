@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# 本地配置与密钥（只提交 *.example）
+.env
+agent.env
+config/identity.yaml
+config/persona.yaml
+*.pem
+*.key
+id_*
+*.pub
+
+# 数据库、产物、备份、日志、截图
+*.db
+*.sqlite3
+backups/
+artifacts/
+.screenshots/
+*.log
+logs/
+
+# 临时脚本与构建产物
+.tmp_*
+tmp/
+build/
+dist/
+node_modules/
